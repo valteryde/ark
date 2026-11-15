@@ -428,7 +428,8 @@ export function mountSpreadsheet(
    * as if no editor were open. Edit mode (true) is entered via F2,
    * double-click, or typing a printable key — the active cell swaps to its
    * `<input>` (via the `sheet-cell-editing` class), gets focus, and edits the
-   * text buffer until Escape/Tab/Enter commit or cancel.
+   * text buffer until Escape cancels it or a commit writes it (Enter, Tab,
+   * blur, or the selection moving).
    */
   let editMode = false;
   /**
@@ -2800,9 +2801,15 @@ export function mountSpreadsheet(
     disconnectLayout = () => ro.disconnect();
   }
 
+  const onPageHide = (): void => {
+    persistActiveInput();
+  };
+  window.addEventListener('pagehide', onPageHide);
+
   {
     const previousDisconnect = disconnectLayout;
     disconnectLayout = () => {
+      window.removeEventListener('pagehide', onPageHide);
       imageLayer?.destroy();
       imageLayer = null;
       previousDisconnect?.();
@@ -2942,8 +2949,10 @@ export function mountSpreadsheet(
     if (rt && suggestPopover.contains(rt)) return;
     if (rt && commentPopover?.contains(rt)) return;
     if (rt && commentPreviewPop.contains(rt)) return;
-    blurHideTimer = setTimeout(() => hideSuggestions(), 120);
+    blurHideTimer = window.setTimeout(() => hideSuggestions(), 120);
   });
+
+  viewport.addEventListener('focusout', onCellEditorFocusOut);
 
   function cellFromPoint(clientX: number, clientY: number): { row: number; col: number } | null {
     const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
@@ -2966,12 +2975,53 @@ export function mountSpreadsheet(
   }
 
   function enterNavigationMode(): void {
-    setEditingOnActive(false);
+    // Clear edit mode before hiding the input so its blur does not commit the
+    // text Escape just restored.
     editMode = false;
+    setEditingOnActive(false);
     const cell = cells.get(cellKey(active.row, active.col));
     const inp = cell ? getCellEditor(cell) : null;
     if (inp && document.activeElement === inp) inp.blur();
     viewport.focus({ preventScroll: true });
+  }
+
+  /**
+   * Write the active editor and leave edit mode without moving the selection.
+   * A rejected value is restored by `persistCellEdit`; the editor still closes
+   * so the cell shows the stored text.
+   */
+  function commitAndCloseInCellEdit(): void {
+    const row = active.row;
+    const col = active.col;
+    persistCellEdit(row, col);
+    editMode = false;
+    const key = cellKey(row, col);
+    if (barDirtyCoord === key) barDirtyCoord = null;
+    setEditingOnActive(false);
+    syncValueBar();
+  }
+
+  function focusLeftEditorChrome(related: EventTarget | null): boolean {
+    if (!(related instanceof Node)) return false;
+    if (suggestPopover.contains(related)) return true;
+    if (commentPopover?.contains(related)) return true;
+    if (commentPreviewPop.contains(related)) return true;
+    return false;
+  }
+
+  /** Commit an in-cell edit when focus leaves the input for somewhere else. */
+  function onCellEditorFocusOut(e: FocusEvent): void {
+    const t = e.target;
+    if (!(t instanceof HTMLInputElement) || !t.classList.contains('sheet-cell-input')) return;
+    if (!editMode) return;
+    const cell = t.closest('.sheet-cell');
+    if (!(cell instanceof HTMLElement)) return;
+    const row = Number(cell.dataset.row);
+    const col = Number(cell.dataset.col);
+    if (row !== active.row || col !== active.col) return;
+    // The suggestion list and comment popovers borrow focus without ending the edit.
+    if (focusLeftEditorChrome(e.relatedTarget)) return;
+    commitAndCloseInCellEdit();
   }
 
   function enterEditMode(opts?: { seed?: string }): void {
@@ -3117,6 +3167,9 @@ export function mountSpreadsheet(
     col = clampColVisible(col);
 
     if (active.row === row && active.col === col && !selectArea.active) {
+      // Enter / arrows at the edge of the sheet land back here. Still write
+      // the open edit — the selection did not change, but the gesture committed.
+      commitAndCloseInCellEdit();
       queueMicrotask(() => {
         viewport.focus({ preventScroll: true });
         scrollActiveIntoView();
@@ -3135,13 +3188,15 @@ export function mountSpreadsheet(
     syncSelectionHighlight();
 
     persistActiveInput();
+    // Clear edit mode before hiding the input. Hiding blurs it, and the blur
+    // handler would otherwise commit again against whatever cell is active.
+    editMode = false;
 
     const prev = cells.get(cellKey(active.row, active.col));
     prev?.classList.remove('sheet-cell-active', 'sheet-cell-editing');
     prev?.removeAttribute('aria-selected');
 
     active = { row, col };
-    editMode = false;
     // Whatever was staged for the previous coordinate has already been committed
     // (or reverted) above; a stale flag would stage it again on the next commit.
     if (barDirtyCoord && barDirtyCoord !== cellKey(row, col)) barDirtyCoord = null;
@@ -3374,11 +3429,11 @@ export function mountSpreadsheet(
     if (e.shiftKey) {
       hideSuggestions();
       persistActiveInput();
+      editMode = false;
       const anchorRow = selectArea.active ? selectArea.row : active.row;
       const anchorCol = selectArea.active ? selectArea.col : active.col;
       cells.get(cellKey(active.row, active.col))?.classList.remove('sheet-cell-active', 'sheet-cell-editing');
       active = { row, col };
-      editMode = false;
       tabAnchorCol = null;
       const nextCell = cells.get(cellKey(row, col));
       nextCell?.classList.add('sheet-cell-active');

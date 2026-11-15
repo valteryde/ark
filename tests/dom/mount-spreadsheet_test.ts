@@ -823,6 +823,172 @@ domTest('a pending value bar edit commits when the selection moves away', (env) 
   assertEquals(container.querySelector('.sheet-cell-active')?.getAttribute('data-row'), '2');
 });
 
+domTest('in-cell edit commits on blur and keeps the selection', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada' });
+  const handle = mountSpreadsheet(container, config({ '1:1': 'Ada' }, { data }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+
+  viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+  const input = container.querySelector('.sheet-cell-active .sheet-cell-input') as HTMLInputElement;
+  input.value = 'Grace Hopper';
+  input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  input.blur();
+
+  assertEquals(data.get(1, 1), 'Grace Hopper');
+  assertEquals(
+    container.querySelector('.sheet-cell[data-row="1"][data-col="1"] .sheet-cell-content')?.textContent,
+    'Grace Hopper',
+  );
+  assertEquals(container.querySelector('.sheet-cell-active')?.getAttribute('data-row'), '1');
+  assertEquals(container.querySelector('.sheet-cell-active')?.classList.contains('sheet-cell-editing'), false);
+  assertEquals(handle.canUndo(), true);
+  assertEquals(handle.undo(), true);
+  assertEquals(data.get(1, 1), 'Ada');
+});
+
+domTest('Enter on the last row commits the in-cell edit', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada' });
+  mountSpreadsheet(container, config({ '1:1': 'Ada' }, { data, rowCount: 1 }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+
+  viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+  const input = container.querySelector('.sheet-cell-active .sheet-cell-input') as HTMLInputElement;
+  input.value = 'Grace Hopper';
+  input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  input.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+  assertEquals(data.get(1, 1), 'Grace Hopper');
+  assertEquals(container.querySelector('.sheet-cell-active')?.getAttribute('data-row'), '1');
+  assertEquals(container.querySelector('.sheet-cell-active')?.classList.contains('sheet-cell-editing'), false);
+});
+
+domTest('ArrowUp on the first row commits the in-cell edit', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada' });
+  mountSpreadsheet(container, config({ '1:1': 'Ada' }, { data }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+
+  viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+  const input = container.querySelector('.sheet-cell-active .sheet-cell-input') as HTMLInputElement;
+  input.value = 'Grace Hopper';
+  input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  input.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+
+  assertEquals(data.get(1, 1), 'Grace Hopper');
+  assertEquals(container.querySelector('.sheet-cell-active')?.getAttribute('data-row'), '1');
+  assertEquals(container.querySelector('.sheet-cell-active')?.classList.contains('sheet-cell-editing'), false);
+});
+
+domTest('Escape in a cell reverts and does not write to the store', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada' });
+  mountSpreadsheet(container, config({ '1:1': 'Ada' }, { data }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+
+  viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+  const input = container.querySelector('.sheet-cell-active .sheet-cell-input') as HTMLInputElement;
+  input.value = 'Nope';
+  input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  input.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+
+  assertEquals(data.get(1, 1), 'Ada');
+  assertEquals(input.value, 'Ada');
+  assertEquals(container.querySelector('.sheet-cell-active')?.classList.contains('sheet-cell-editing'), false);
+});
+
+domTest('a rejected in-cell value is not written when the editor blurs', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:2': 12 });
+  const realSetTimeout = env.window.setTimeout.bind(env.window);
+  const timers: number[] = [];
+  env.window.setTimeout = (cb: () => void, ms?: number) => {
+    const id = realSetTimeout(cb, ms) as unknown as number;
+    timers.push(id);
+    return id;
+  };
+  try {
+    mountSpreadsheet(container, config({ '1:2': 12 }, { data }));
+    const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+
+    viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+    const input = container.querySelector('.sheet-cell-active .sheet-cell-input') as HTMLInputElement;
+    input.value = 'twelve';
+    input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+    input.blur();
+
+    assertEquals(data.get(1, 2), 12);
+    assertEquals(container.querySelector('.sheet-cell-active')?.getAttribute('data-col'), '2');
+    assertEquals(container.querySelector('.sheet-cell-active')?.classList.contains('sheet-cell-editing'), false);
+  } finally {
+    for (const id of timers) env.window.clearTimeout(id);
+    env.window.setTimeout = realSetTimeout;
+  }
+});
+
+domTest('picking a suggestion does not commit until the editor blurs', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({});
+  const realSetTimeout = env.window.setTimeout.bind(env.window);
+  const timers: number[] = [];
+  env.window.setTimeout = (cb: () => void, ms?: number) => {
+    const id = realSetTimeout(cb, ms) as unknown as number;
+    timers.push(id);
+    return id;
+  };
+  try {
+    mountSpreadsheet(container, config({}, { data }));
+    const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+
+    viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+    const input = container.querySelector('.sheet-cell-active .sheet-cell-input') as HTMLInputElement;
+    input.value = 'd';
+    input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+
+    const option = container.querySelector('.sheet-suggest-row') as HTMLElement;
+    assertExists(option);
+    input.dispatchEvent(
+      new env.window.FocusEvent('focusout', { bubbles: true, relatedTarget: option }),
+    );
+    assertEquals(data.get(1, 3), undefined);
+    assertEquals(container.querySelector('.sheet-cell-active')?.classList.contains('sheet-cell-editing'), true);
+
+    option.dispatchEvent(new env.window.Event('pointerdown', { bubbles: true, cancelable: true }));
+    assertEquals(input.value, 'done');
+    assertEquals(data.get(1, 3), undefined);
+
+    input.blur();
+    assertEquals(data.get(1, 3), 'done');
+    assertEquals(
+      container.querySelector('.sheet-cell[data-row="1"][data-col="3"] .sheet-cell-content')?.textContent,
+      'Done',
+    );
+  } finally {
+    for (const id of timers) env.window.clearTimeout(id);
+    env.window.setTimeout = realSetTimeout;
+  }
+});
+
+domTest('pagehide commits an open in-cell edit', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada' });
+  mountSpreadsheet(container, config({ '1:1': 'Ada' }, { data }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+
+  viewport.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+  const input = container.querySelector('.sheet-cell-active .sheet-cell-input') as HTMLInputElement;
+  input.value = 'Grace Hopper';
+  input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  assertEquals(data.get(1, 1), 'Ada');
+
+  env.window.dispatchEvent(new env.window.Event('pagehide'));
+  assertEquals(data.get(1, 1), 'Grace Hopper');
+});
+
 domTest('in-cell typing mirrors into the value bar', (env) => {
   const container = env.makeContainer();
   const data = createInMemoryDataStore({ '1:1': 'Ada' });
