@@ -1242,6 +1242,17 @@ a.app-sheet-tabs__tab {
   max-width: var(--sheet-spill-w, 100%);
 }
 
+/* While editing, match the content: at least the cell, growing with the text,
+   and never past the spill allowance. That allowance is the room until the
+   next occupied cell, so it is a cap, not the editor's width. */
+.sheet-cell--spill.sheet-cell-editing .sheet-cell-input {
+  field-sizing: content;
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 100%;
+  max-width: var(--sheet-spill-w, 100%);
+}
+
 /* Number columns keep their right alignment, so their text escapes leftwards
    instead — same mechanism, the flex alignment places the widened content. */
 
@@ -1379,6 +1390,9 @@ a.app-sheet-tabs__tab {
 
 .sheet-cell-input {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
   padding: 0 0;
   margin: var(--sheet-input-top-margin) 0;
   height: calc(100% - var(--sheet-input-top-margin) * 2);
@@ -1387,8 +1401,9 @@ a.app-sheet-tabs__tab {
   font-size: 0.8125rem;
   font-family: inherit;
   color: inherit;
-  overflow: visible;
+  overflow: hidden;
   background: transparent;
+  contain: layout paint;
 }
 
 .sheet-cell:last-child {

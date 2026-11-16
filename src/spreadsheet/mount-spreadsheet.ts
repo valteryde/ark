@@ -1783,30 +1783,20 @@ export function mountSpreadsheet(
       content.className = 'sheet-cell-content';
       applyCellDisplay(content, columnAt(col), display);
 
-      const input = document.createElement('input');
-      input.className = 'sheet-cell-input';
-      input.type = 'text';
-      input.autocomplete = 'off';
       const colDef = columnAt(col);
       if (columnValueType(colDef) === 'number') {
-        input.inputMode = 'decimal';
         cell.classList.add('sheet-cell--number');
       }
       if (isSelectColumn(colDef)) {
-        input.dataset.sheetValueType = 'select';
         cell.classList.add('sheet-cell--select');
       }
       if (isLinkColumn(colDef)) {
         cell.classList.add('sheet-cell--link');
         if (!linkButtonLabel(colDef)) cell.classList.add('sheet-cell--link-icon');
       }
-      input.value = display;
       if (ghost || colDef?.readOnly) {
         cell.classList.add('sheet-cell-readonly');
         if (ghost) cell.classList.add('sheet-cell--ghost');
-        input.readOnly = true;
-        input.tabIndex = -1;
-        input.setAttribute('aria-readonly', 'true');
       }
 
       // Dropdown affordance for editable select cells (shown on hover / active).
@@ -1827,7 +1817,7 @@ export function mountSpreadsheet(
         cell.setAttribute('aria-selected', 'true');
       }
 
-      cell.append(content, input);
+      cell.append(content);
       cells.set(key, cell);
       if (!ghost) updateCommentIndicator(row, col);
       rowCells.appendChild(cell);
@@ -1837,6 +1827,47 @@ export function mountSpreadsheet(
     rowEl.append(rowGutter, rowCells);
     gridBody.appendChild(rowEl);
   }
+
+  /**
+   * One editor for the whole sheet. It sits in the active editable cell, so
+   * `.sheet-cell-active .sheet-cell-input` and `getCellEditor` keep working,
+   * and it is removed for read-only and padding cells. Keystrokes then touch
+   * a single input instead of one per cell.
+   */
+  const cellEditor = document.createElement('input');
+  cellEditor.className = 'sheet-cell-input';
+  cellEditor.type = 'text';
+  cellEditor.autocomplete = 'off';
+  cellEditor.autocapitalize = 'off';
+  cellEditor.spellcheck = false;
+
+  function placeCellEditor(row: number, col: number): void {
+    const cell = cells.get(cellKey(row, col));
+    const editable = !!cell && !isGhostRow(row) && isEditableCol(col);
+    if (!editable || !cell) {
+      cellEditor.remove();
+      return;
+    }
+    const colDef = columnAt(col);
+    cellEditor.inputMode = columnValueType(colDef) === 'number' ? 'decimal' : '';
+    if (isSelectColumn(colDef)) cellEditor.dataset.sheetValueType = 'select';
+    else delete cellEditor.dataset.sheetValueType;
+    cellEditor.readOnly = false;
+    cellEditor.tabIndex = 0;
+    cellEditor.removeAttribute('aria-readonly');
+    if (cellEditor.parentElement !== cell) cell.appendChild(cellEditor);
+    const pending = editMode || barDirtyCoord === cellKey(row, col);
+    if (!pending) {
+      const stored = data.get(row, col);
+      cellEditor.value = stored !== undefined ? String(stored) : '';
+    }
+  }
+
+  function adoptEditorForActive(): void {
+    placeCellEditor(active.row, active.col);
+  }
+
+  adoptEditorForActive();
 
   copyMarqueeEl = document.createElement('div');
   copyMarqueeEl.className = 'sheet-copy-marquee';
@@ -1884,19 +1915,11 @@ export function mountSpreadsheet(
     content.className = 'sheet-cell-content';
     content.textContent = '';
 
-    const input = document.createElement('input');
-    input.className = 'sheet-cell-input';
-    input.type = 'text';
-    input.readOnly = true;
-    input.tabIndex = -1;
-    input.value = '';
-    input.setAttribute('aria-hidden', 'true');
-
     const gr = isGhostRow(row);
     cell.classList.add('sheet-cell-readonly');
     if (gr) cell.classList.add('sheet-cell--ghost');
 
-    cell.append(content, input);
+    cell.append(content);
     return cell;
   }
 
@@ -3204,11 +3227,7 @@ export function mountSpreadsheet(
     next?.classList.add('sheet-cell-active');
     next?.setAttribute('aria-selected', 'true');
 
-    const inp = next ? getCellEditor(next) : null;
-    if (inp) {
-      const stored = data.get(row, col);
-      inp.value = stored !== undefined ? String(stored) : '';
-    }
+    adoptEditorForActive();
     // The selection notify above still describes the previous coordinate, so the
     // bar needs an explicit sync once `active` and its editor buffer are updated.
     syncValueBar();
@@ -3257,11 +3276,7 @@ export function mountSpreadsheet(
     active = { row, col: firstVisibleCol() };
     const next = cells.get(cellKey(row, firstVisibleCol()));
     next?.classList.add('sheet-cell-active');
-    const inp = next ? getCellEditor(next) : null;
-    if (inp) {
-      const stored = data.get(row, firstVisibleCol());
-      inp.value = stored !== undefined ? String(stored) : '';
-    }
+    adoptEditorForActive();
     selectArea.row = anchorRow;
     selectArea.col = firstVisibleCol();
     selectArea.rowEnd = row;
@@ -3292,11 +3307,7 @@ export function mountSpreadsheet(
     active = { row: 1, col };
     const next = cells.get(cellKey(1, col));
     next?.classList.add('sheet-cell-active');
-    const inp = next ? getCellEditor(next) : null;
-    if (inp) {
-      const stored = data.get(1, col);
-      inp.value = stored !== undefined ? String(stored) : '';
-    }
+    adoptEditorForActive();
     selectArea.row = 1;
     selectArea.col = anchorCol;
     selectArea.rowEnd = dataRowCount;
@@ -3437,11 +3448,7 @@ export function mountSpreadsheet(
       tabAnchorCol = null;
       const nextCell = cells.get(cellKey(row, col));
       nextCell?.classList.add('sheet-cell-active');
-      const inpExtend = nextCell ? getCellEditor(nextCell) : null;
-      if (inpExtend) {
-        const stored = data.get(row, col);
-        inpExtend.value = stored !== undefined ? String(stored) : '';
-      }
+      adoptEditorForActive();
       selectArea.row = anchorRow;
       selectArea.col = anchorCol;
       selectArea.rowEnd = row;
@@ -3481,11 +3488,7 @@ export function mountSpreadsheet(
     active = { row, col };
     const next = cells.get(cellKey(row, col));
     next?.classList.add('sheet-cell-active');
-    const inp = next ? getCellEditor(next) : null;
-    if (inp) {
-      const stored = data.get(row, col);
-      inp.value = stored !== undefined ? String(stored) : '';
-    }
+    adoptEditorForActive();
 
     // Second click of a double-click: enter edit mode here because
     // preventDefault() on pointerdown suppresses the dblclick event in most browsers.
@@ -3899,7 +3902,8 @@ export function mountSpreadsheet(
         data.set(r, c, '');
         const contentEl = cell.querySelector<HTMLDivElement>('.sheet-cell-content')!;
         applyCellDisplay(contentEl, columnAt(c), '');
-        getCellEditor(cell)!.value = '';
+        const editor = getCellEditor(cell);
+        if (editor) editor.value = '';
         syncCellChrome(r, c);
       });
       if (history && before) {

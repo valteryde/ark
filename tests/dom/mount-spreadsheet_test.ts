@@ -1,4 +1,4 @@
-import { assertEquals, assertExists } from '@std/assert';
+import { assertEquals, assertExists, assertStrictEquals } from '@std/assert';
 import { setupDom, teardownDom, type DomEnv } from './setup.ts';
 import { mountSpreadsheet } from '../../src/spreadsheet/mount-spreadsheet.ts';
 import { createInMemoryDataStore } from '../../src/spreadsheet/data-store.ts';
@@ -1077,4 +1077,478 @@ domTest('showValueBar false omits the bar entirely', (env) => {
   const container = env.makeContainer();
   mountSpreadsheet(container, config({}, { showValueBar: false }));
   assertEquals(container.querySelector('.sheet-input-bar'), null);
+  assertEquals(cellEditors(container).length, 1);
+});
+
+function cellEditors(container: ParentNode): HTMLInputElement[] {
+  return [...container.querySelectorAll<HTMLInputElement>('.sheet-cell-input')];
+}
+
+function cellAt(container: ParentNode, row: number, col: number): HTMLElement {
+  const cell = container.querySelector<HTMLElement>(
+    `.sheet-cell[data-row="${row}"][data-col="${col}"]`,
+  );
+  assertExists(cell);
+  return cell;
+}
+
+function press(env: DomEnv, target: EventTarget, key: string, init: KeyboardEventInit = {}): void {
+  target.dispatchEvent(
+    new env.window.KeyboardEvent('keydown', {
+      key,
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    }),
+  );
+}
+
+function pointerDown(env: DomEnv, target: EventTarget, init: MouseEventInit = {}): void {
+  const proto = env.window.HTMLElement.prototype;
+  // JSDOM has no pointer capture; the grid calls it while selecting a cell.
+  if (typeof proto.setPointerCapture !== 'function') proto.setPointerCapture = () => {};
+  if (typeof proto.releasePointerCapture !== 'function') proto.releasePointerCapture = () => {};
+  target.dispatchEvent(
+    new env.window.MouseEvent('pointerdown', { bubbles: true, button: 0, ...init }),
+  );
+}
+
+domTest('the grid has one in-cell editor, parked on the active cell', (env) => {
+  const container = env.makeContainer();
+  mountSpreadsheet(
+    container,
+    config({ '1:1': 'Ada', '2:2': 12, '3:3': 'done' }, { rowCount: 8 }),
+  );
+
+  assertEquals(container.querySelectorAll('.sheet-cell').length, 8 * 3);
+  const editors = cellEditors(container);
+  assertEquals(editors.length, 1);
+  const editor = editors[0]!;
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 1));
+  assertEquals(editor.value, 'Ada');
+  assertEquals(editor.spellcheck, false);
+  assertEquals(editor.autocomplete, 'off');
+  assertEquals(editor.autocapitalize, 'off');
+  assertEquals(editor.readOnly, false);
+  assertEquals(editor.dataset.sheetValueType, undefined);
+  assertEquals(container.querySelector('.sheet-input-bar .sheet-cell-input'), null);
+  assertEquals(container.querySelectorAll('.sheet-cell:not(.sheet-cell-active) .sheet-cell-input').length, 0);
+});
+
+domTest('initialSelection parks the same editor on that cell', (env) => {
+  const container = env.makeContainer();
+  mountSpreadsheet(
+    container,
+    config(
+      { '1:1': 'Ada', '2:3': 'done' },
+      { initialSelection: { row: 2, col: 3 } },
+    ),
+  );
+
+  const editors = cellEditors(container);
+  assertEquals(editors.length, 1);
+  const editor = editors[0]!;
+  assertStrictEquals(editor.parentElement, cellAt(container, 2, 3));
+  assertEquals(editor.value, 'done');
+  assertEquals(editor.dataset.sheetValueType, 'select');
+  assertEquals(editor.inputMode, '');
+  assertEquals(cellAt(container, 1, 1).querySelector('.sheet-cell-input'), null);
+});
+
+domTest('arrow keys move the same editor and follow the column', (env) => {
+  const container = env.makeContainer();
+  mountSpreadsheet(container, config({ '1:1': 'Ada', '1:2': 12, '1:3': 'open', '2:1': 'Grace' }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+  const editor = cellEditors(container)[0]!;
+
+  press(env, viewport, 'ArrowRight');
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 2));
+  assertEquals(editor.value, '12');
+  assertEquals(editor.inputMode, 'decimal');
+  assertEquals(editor.dataset.sheetValueType, undefined);
+  assertEquals(editor.spellcheck, false);
+
+  press(env, viewport, 'ArrowRight');
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 3));
+  assertEquals(editor.value, 'open');
+  assertEquals(editor.dataset.sheetValueType, 'select');
+  assertEquals(editor.inputMode, '');
+
+  press(env, viewport, 'ArrowDown');
+  press(env, viewport, 'ArrowLeft');
+  press(env, viewport, 'ArrowLeft');
+  assertStrictEquals(editor.parentElement, cellAt(container, 2, 1));
+  assertEquals(editor.value, 'Grace');
+  assertEquals(editor.dataset.sheetValueType, undefined);
+  assertEquals(cellEditors(container).length, 1);
+
+  for (let i = 0; i < 16; i++) {
+    press(env, viewport, ['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp'][i % 4]!);
+    assertEquals(cellEditors(container).length, 1);
+    assertStrictEquals(cellEditors(container)[0], editor);
+    assertStrictEquals(editor.parentElement, container.querySelector('.sheet-cell-active'));
+  }
+});
+
+domTest('an in-cell edit commits to the cell that owned it, then the editor loads the next cell', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada', '1:2': 12 });
+  mountSpreadsheet(container, config({}, { data }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+  const editor = cellEditors(container)[0]!;
+
+  press(env, viewport, 'F2');
+  assertEquals(cellAt(container, 1, 1).classList.contains('sheet-cell-editing'), true);
+  editor.value = 'Grace Hopper';
+  editor.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  press(env, editor, 'ArrowRight');
+
+  assertEquals(data.get(1, 1), 'Grace Hopper');
+  assertEquals(data.get(1, 2), 12);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 2));
+  assertEquals(editor.value, '12');
+  assertEquals(cellAt(container, 1, 1).classList.contains('sheet-cell-editing'), false);
+  assertEquals(cellAt(container, 1, 2).classList.contains('sheet-cell-editing'), false);
+  assertEquals(cellAt(container, 1, 1).querySelector('.sheet-cell-input'), null);
+});
+
+domTest('typing, Escape, and Delete keep a single editor', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada' });
+  mountSpreadsheet(container, config({}, { data }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+  const editor = cellEditors(container)[0]!;
+  const { input: bar } = barOf(container);
+
+  press(env, viewport, 'A');
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertEquals(editor.value, 'A');
+  assertEquals(bar.value, 'A');
+  assertEquals(cellAt(container, 1, 1).classList.contains('sheet-cell-editing'), true);
+
+  press(env, editor, 'Escape');
+  assertEquals(editor.value, 'Ada');
+  assertEquals(data.get(1, 1), 'Ada');
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 1));
+  assertEquals(cellAt(container, 1, 1).classList.contains('sheet-cell-editing'), false);
+
+  press(env, viewport, 'Delete');
+  assertEquals(data.get(1, 1), '');
+  assertEquals(editor.value, '');
+  assertEquals(cellEditors(container).length, 1);
+  assertEquals(cellAt(container, 1, 1).querySelector('.sheet-cell-content')?.textContent, '');
+});
+
+domTest('pointer, shift-click, and header selection move the same editor', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada', '2:2': 9, '3:1': 'Grace', '1:3': 'done' });
+  mountSpreadsheet(container, config({}, { data }));
+  const editor = cellEditors(container)[0]!;
+
+  pointerDown(env, cellAt(container, 2, 2));
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertStrictEquals(editor.parentElement, cellAt(container, 2, 2));
+  assertEquals(editor.value, '9');
+  assertEquals(editor.inputMode, 'decimal');
+
+  pointerDown(env, cellAt(container, 1, 3), { shiftKey: true });
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 3));
+  assertEquals(editor.value, 'done');
+  assertEquals(editor.dataset.sheetValueType, 'select');
+  assertEquals(cellEditors(container).length, 1);
+
+  pointerDown(env, container.querySelector('.sheet-row-gutter[data-row="3"]')!);
+  assertStrictEquals(editor.parentElement, cellAt(container, 3, 1));
+  assertEquals(editor.value, 'Grace');
+  assertEquals(editor.dataset.sheetValueType, undefined);
+
+  pointerDown(env, container.querySelector('.sheet-column-header[data-col="2"]')!);
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 2));
+  assertEquals(editor.inputMode, 'decimal');
+  assertEquals(cellEditors(container).length, 1);
+  assertEquals(editor.spellcheck, false);
+});
+
+domTest('double-click edits the clicked cell through the shared editor', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada', '2:1': 'Grace' });
+  mountSpreadsheet(container, config({}, { data }));
+  const editor = cellEditors(container)[0]!;
+
+  pointerDown(env, cellAt(container, 2, 1), { detail: 2 });
+
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertStrictEquals(editor.parentElement, cellAt(container, 2, 1));
+  assertEquals(editor.value, 'Grace');
+  assertEquals(cellAt(container, 2, 1).classList.contains('sheet-cell-editing'), true);
+  assertEquals(cellAt(container, 1, 1).classList.contains('sheet-cell-editing'), false);
+  assertEquals(cellAt(container, 1, 1).querySelector('.sheet-cell-input'), null);
+});
+
+domTest('deleting a range clears every selected cell and only the active editor', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({
+    '1:1': 'Ada',
+    '1:2': 5,
+    '1:3': 'done',
+    '2:1': 'Keep',
+  });
+  mountSpreadsheet(container, config({}, { data }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+  const editor = cellEditors(container)[0]!;
+
+  press(env, viewport, 'ArrowRight', { shiftKey: true });
+  press(env, viewport, 'ArrowRight', { shiftKey: true });
+  press(env, viewport, 'Delete');
+
+  assertEquals(data.get(1, 1), '');
+  assertEquals(data.get(1, 2), '');
+  assertEquals(data.get(1, 3), '');
+  assertEquals(data.get(2, 1), 'Keep');
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 1));
+  assertEquals(editor.value, '');
+  assertEquals(cellAt(container, 1, 2).querySelector('.sheet-cell-input'), null);
+  assertEquals(cellAt(container, 1, 3).querySelector('.sheet-cell-input'), null);
+  assertEquals(cellAt(container, 1, 3).querySelector('.sheet-cell-content')?.textContent, '');
+  assertEquals(cellAt(container, 2, 1).textContent?.includes('Keep'), true);
+});
+
+domTest('read-only and link cells do not keep an in-cell editor', (env) => {
+  const container = env.makeContainer();
+  const cols: SpreadsheetColumn[] = [
+    { id: 'id', header: 'ID', widthPx: 60, readOnly: true },
+    { id: 'name', header: 'Name', widthPx: 160 },
+    { id: 'open', header: 'Open', widthPx: 56, valueType: 'link', icon: 'eye' },
+  ];
+  const data = createInMemoryDataStore({ '1:1': 'REC-7', '1:2': 'Ada', '1:3': 'https://example.com' });
+  mountSpreadsheet(container, config({}, { columns: cols, data, rowCount: 2 }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+
+  assertEquals(cellEditors(container).length, 0);
+  assertEquals(cellAt(container, 1, 1).querySelector('.sheet-cell-input'), null);
+
+  press(env, viewport, 'ArrowRight');
+  const editor = cellEditors(container)[0]!;
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 2));
+  assertEquals(editor.value, 'Ada');
+  assertEquals(editor.spellcheck, false);
+
+  press(env, viewport, 'ArrowRight');
+  assertEquals(cellEditors(container).length, 0);
+  assertEquals(editor.isConnected, false);
+  assertEquals(cellAt(container, 1, 3).classList.contains('sheet-cell--link'), true);
+
+  pointerDown(env, cellAt(container, 1, 3), { detail: 2 });
+  assertEquals(cellEditors(container).length, 0);
+  assertEquals(cellAt(container, 1, 3).classList.contains('sheet-cell-editing'), false);
+
+  press(env, viewport, 'ArrowLeft');
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 2));
+  assertEquals(editor.value, 'Ada');
+});
+
+domTest('padding rows and padding columns never receive an editor', (env) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  class ImmediateResizeObserver {
+    cb: () => void;
+    constructor(cb: () => void) {
+      this.cb = cb;
+    }
+    observe(): void {
+      this.cb();
+    }
+    unobserve(): void {}
+    disconnect(): void {}
+  }
+  (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ImmediateResizeObserver;
+
+  const proto = env.window.HTMLElement.prototype;
+  const prevWidth = Object.getOwnPropertyDescriptor(proto, 'clientWidth');
+  Object.defineProperty(proto, 'clientWidth', {
+    configurable: true,
+    get() {
+      return (this as HTMLElement).classList?.contains('sheet-viewport') ? 2400 : 0;
+    },
+  });
+
+  try {
+    const container = env.makeContainer();
+    mountSpreadsheet(container, config({ '1:1': 'Ada' }, { rowCount: 2, ghostRowCount: 3 }));
+
+    const paddingCols = container.querySelectorAll('.sheet-cell--ghost-column');
+    assertEquals(paddingCols.length > 0, true);
+    assertEquals(container.querySelector('.sheet-cell--ghost-column .sheet-cell-input'), null);
+    assertEquals(container.querySelector('.sheet-cell--ghost .sheet-cell-input'), null);
+
+    const editors = cellEditors(container);
+    assertEquals(editors.length, 1);
+    assertStrictEquals(editors[0]?.parentElement, cellAt(container, 1, 1));
+    assertEquals(
+      container.querySelectorAll('.sheet-cell').length,
+      paddingCols.length + (2 + 3) * 3,
+    );
+  } finally {
+    if (prevWidth) Object.defineProperty(proto, 'clientWidth', prevWidth);
+    if (previous) Object.defineProperty(globalThis, 'ResizeObserver', previous);
+    else delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
+  }
+});
+
+domTest('the value bar writes through the shared editor', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada', '2:1': 'Grace' });
+  mountSpreadsheet(container, config({}, { data }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+  const editor = cellEditors(container)[0]!;
+  const { input } = barOf(container);
+
+  input.focus();
+  input.value = 'Grace Hopper';
+  input.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertEquals(editor.value, 'Grace Hopper');
+
+  press(env, viewport, 'ArrowDown');
+  assertEquals(data.get(1, 1), 'Grace Hopper');
+  assertStrictEquals(editor.parentElement, cellAt(container, 2, 1));
+  assertEquals(editor.value, 'Grace');
+  assertEquals(cellEditors(container).length, 1);
+});
+
+domTest('editing a spilling cell keeps the one editor in that cell', (env) => {
+  const container = env.makeContainer();
+  const text = 'a description that is far too long for one column';
+  mountSpreadsheet(container, config({ '1:1': text }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+  const cell = cellAt(container, 1, 1);
+  const spillWidth = cell.style.getPropertyValue('--sheet-spill-w');
+
+  assertEquals(cell.classList.contains('sheet-cell--spill'), true);
+  assertEquals(spillWidth, '364px');
+
+  press(env, viewport, 'F2');
+  const editor = cellEditors(container)[0]!;
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(editor.parentElement, cell);
+  assertEquals(editor.value, text);
+  assertEquals(editor.spellcheck, false);
+  assertEquals(editor.style.width, '');
+  assertEquals(cell.classList.contains('sheet-cell--spill'), true);
+  assertEquals(cell.classList.contains('sheet-cell-editing'), true);
+
+  editor.value = `${text} and then some more`;
+  editor.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  assertEquals(cell.style.getPropertyValue('--sheet-spill-w'), spillWidth);
+  assertEquals(editor.style.width, '');
+  assertEquals(cellEditors(container).length, 1);
+  assertEquals(cellAt(container, 1, 2).querySelector('.sheet-cell-input'), null);
+});
+
+domTest('undo of another cell does not move or overwrite the editor', (env) => {
+  const container = env.makeContainer();
+  const data = createInMemoryDataStore({ '1:1': 'Ada', '2:1': 'Grace' });
+  const handle = mountSpreadsheet(container, config({}, { data }));
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+  const editor = cellEditors(container)[0]!;
+
+  press(env, viewport, 'F2');
+  editor.value = 'Nia';
+  editor.dispatchEvent(new env.window.Event('input', { bubbles: true }));
+  editor.blur();
+  assertEquals(data.get(1, 1), 'Nia');
+
+  press(env, viewport, 'ArrowDown');
+  assertEquals(handle.undo(), true);
+
+  assertEquals(data.get(1, 1), 'Ada');
+  assertEquals(cellAt(container, 1, 1).querySelector('.sheet-cell-content')?.textContent, 'Ada');
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertStrictEquals(editor.parentElement, cellAt(container, 2, 1));
+  assertEquals(editor.value, 'Grace');
+
+  assertEquals(handle.redo(), true);
+  assertEquals(data.get(1, 1), 'Nia');
+  assertEquals(cellAt(container, 1, 1).querySelector('.sheet-cell-content')?.textContent, 'Nia');
+  assertStrictEquals(editor.parentElement, cellAt(container, 2, 1));
+  assertEquals(editor.value, 'Grace');
+  assertEquals(cellAt(container, 1, 1).querySelector('.sheet-cell-input'), null);
+});
+
+domTest('an external value updates the shared editor only on its cell', (env) => {
+  const container = env.makeContainer();
+  const handle = mountSpreadsheet(container, config({ '1:1': 'Ada', '2:1': 'Grace' }));
+  const editor = cellEditors(container)[0]!;
+
+  assertEquals(handle.applyExternalValue(2, 1, 'Nia'), true);
+  assertEquals(editor.value, 'Ada');
+  assertEquals(cellEditors(container).length, 1);
+  assertEquals(cellAt(container, 2, 1).querySelector('.sheet-cell-content')?.textContent, 'Nia');
+  assertEquals(cellAt(container, 2, 1).querySelector('.sheet-cell-input'), null);
+
+  assertEquals(handle.applyExternalValue(1, 1, 'Grace Hopper'), true);
+  assertEquals(editor.value, 'Grace Hopper');
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 1));
+  assertEquals(cellEditors(container).length, 1);
+});
+
+domTest('showValueBar false still uses the single in-cell editor', (env) => {
+  const container = env.makeContainer();
+  mountSpreadsheet(
+    container,
+    config({ '1:1': 'Ada', '1:2': 4 }, { showValueBar: false }),
+  );
+  const viewport = container.querySelector('.sheet-viewport') as HTMLElement;
+  const editor = cellEditors(container)[0]!;
+
+  assertEquals(container.querySelector('.sheet-input-bar'), null);
+  press(env, viewport, 'ArrowRight');
+  assertEquals(cellEditors(container).length, 1);
+  assertStrictEquals(cellEditors(container)[0], editor);
+  assertStrictEquals(editor.parentElement, cellAt(container, 1, 2));
+  assertEquals(editor.value, '4');
+  assertEquals(editor.inputMode, 'decimal');
+});
+
+Deno.test('the in-cell editor stays cell-sized and only grows up to the spill allowance', () => {
+  const css = Deno.readTextFileSync(new URL('../../src/sheet.css', import.meta.url));
+  const base = css.match(/\.sheet-cell-input \{[^}]*overflow: hidden;[^}]*\}/);
+  assertExists(base);
+  assertEquals(base[0].includes('min-width: 0;'), true);
+  assertEquals(base[0].includes('max-width: 100%;'), true);
+  assertEquals(base[0].includes('overflow: hidden;'), true);
+
+  const spill = css.match(
+    /\.sheet-cell--spill\.sheet-cell-editing \.sheet-cell-input \{[^}]+\}/,
+  );
+  assertExists(spill);
+  const decl = Object.fromEntries(
+    spill[0]
+      .slice(spill[0].indexOf('{') + 1, spill[0].lastIndexOf('}'))
+      .split(';')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => {
+        const cut = part.indexOf(':');
+        return [part.slice(0, cut).trim(), part.slice(cut + 1).trim()];
+      }),
+  );
+  assertEquals(decl['field-sizing'], 'content');
+  assertEquals(decl['width'], 'auto');
+  assertEquals(decl['min-width'], '100%');
+  assertEquals(decl['max-width'], 'var(--sheet-spill-w, 100%)');
 });

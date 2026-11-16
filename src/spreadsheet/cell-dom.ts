@@ -2,7 +2,10 @@ import { sanitizeCellStyle } from './cell-style.ts';
 import { formatCellHtml } from './cell-display.ts';
 import type { SpreadsheetColumn } from './types.ts';
 
-/** The `<input>` editor inside a cell shell, if present. */
+/**
+ * The sheet's single in-cell editor, when it currently lives in this cell.
+ * `mountSpreadsheet` keeps one `<input>` and moves it onto the active editable cell.
+ */
 export function getCellEditor(cell: HTMLElement): HTMLInputElement | null {
   return cell.querySelector<HTMLInputElement>('.sheet-cell-input');
 }
